@@ -6,6 +6,14 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing version tag to publish from main. Leave empty for a build only.
+        type: string
+        required: false
+
+env:
+  RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag || '' }}
 
 permissions:
   contents: read
@@ -18,7 +26,19 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || '' }}
+          fetch-depth: 0
           persist-credentials: false
+      - name: Read release notes from the checked-out tag
+        if: env.RELEASE_TAG != ''
+        run: |
+          version="$(plutil -extract CFBundleShortVersionString raw Info.plist)"
+          [[ "$RELEASE_TAG" == "v$version" ]]
+          ref="refs/tags/$RELEASE_TAG"
+          [[ "$(git rev-parse "$ref^{commit}")" == "$(git rev-parse HEAD)" ]]
+          mkdir -p dist
+          git for-each-ref --format='%(contents)' "$ref" > dist/notes.md
+          [[ -s dist/notes.md ]]
       - name: Build, sign and verify the app archive
         run: /bin/zsh package.zsh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -27,12 +47,15 @@ jobs:
           path: |
             dist/*.zip
             dist/*.zip.sha256
+            dist/notes.md
           if-no-files-found: error
           compression-level: 0
 
   release:
     name: Publish GitHub release
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && startsWith(inputs.release_tag, 'v'))
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -50,5 +73,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           sha256sum --check --strict ./*.zip.sha256
-          gh release create "$GITHUB_REF_NAME" ./*.zip ./*.zip.sha256 \
-            --verify-tag --title "DisplayDock ${GITHUB_REF_NAME#v}" --notes-from-tag
+          gh release create "$RELEASE_TAG" ./*.zip ./*.zip.sha256 \
+            --verify-tag --title "DisplayDock ${RELEASE_TAG#v}" --notes-file notes.md

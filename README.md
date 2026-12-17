@@ -56,3 +56,5 @@ The build prints the path to the locally signed app. Run `./package.zsh` to prod
 ## Releases
 
 GitHub Actions builds the app for pushes to `main`, pull requests, manual runs, and version tags. To publish a release, update the version and build number in `Info.plist`, commit the changes, and push an annotated tag matching `v<CFBundleShortVersionString>`. The release uses the tag annotation as its notes and attaches the verified ZIP and checksum.
+
+If publication fails, run **Build and release** from `main` and enter the existing tag in `release_tag`. This rebuilds the tagged source and publishes it without moving the tag. Leave the field empty for a build only.
