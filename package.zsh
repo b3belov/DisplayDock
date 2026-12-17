@@ -15,7 +15,7 @@ archive="DisplayDock-$version-macos-arm64.zip"
 # Check the signed application as it will be extracted from the download.
 /usr/bin/ditto -x -k "$build/$archive" "$build/extracted"
 /usr/bin/codesign --verify --strict --verbose=2 "$build/extracted/DisplayDock.app"
-/usr/bin/lipo -verify_arch arm64 "$build/extracted/DisplayDock.app/Contents/MacOS/DisplayDock"
+/usr/bin/lipo "$build/extracted/DisplayDock.app/Contents/MacOS/DisplayDock" -verify_arch arm64
 /bin/mv "$build/$archive" "dist/$archive"
 cd dist
 /usr/bin/shasum -a 256 "$archive" > "$archive.sha256"
