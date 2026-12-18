@@ -1,51 +1,8 @@
 import AppKit
-import CoreGraphics
-import IOKit
 import Combine
 
 private let dockDomain = "com.apple.dock" as CFString
 private let orientation = "orientation" as CFString
-
-// On Apple silicon an unused external port has no DisplayAttributes. When
-// both kinds of screen are online, distinguish a monitor from e.g. Sidecar.
-private func hasPhysicalMonitor() -> Bool? {
-    var iterator: io_iterator_t = 0
-    guard IOServiceGetMatchingServices(kIOMainPortDefault,
-            IOServiceMatching("IOMobileFramebuffer"), &iterator) == KERN_SUCCESS else {
-        return nil
-    }
-    defer { IOObjectRelease(iterator) }
-    var sawExternalPort = false
-    while case let port = IOIteratorNext(iterator), port != 0 {
-        defer { IOObjectRelease(port) }
-        guard IORegistryEntryCreateCFProperty(port, "external" as CFString, nil, 0)?
-            .takeRetainedValue() as? Bool == true else { continue }
-        sawExternalPort = true
-        if IORegistryEntryCreateCFProperty(port, "DisplayAttributes" as CFString, nil, 0)?
-            .takeRetainedValue() != nil { return true }
-    }
-    return sawExternalPort ? false : nil
-}
-
-struct Screens {
-    let builtIn: Bool
-    let external: Bool
-    var target: String { external ? "left" : "bottom" }
-
-    static func current() -> Screens? {
-        var count: UInt32 = 0
-        guard CGGetOnlineDisplayList(0, nil, &count) == .success, count > 0 else { return nil }
-        var ids = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        guard CGGetOnlineDisplayList(count, &ids, &count) == .success else { return nil }
-        let online = ids.prefix(Int(count))
-        guard online.contains(where: { CGDisplayIsActive($0) != 0 && CGDisplayIsAsleep($0) == 0 })
-            else { return nil }
-        let builtIn = online.contains { CGDisplayIsBuiltin($0) != 0 }
-        let other = online.contains { CGDisplayIsBuiltin($0) == 0 }
-        return Screens(builtIn: builtIn,
-                       external: other && (!builtIn || hasPhysicalMonitor() != false))
-    }
-}
 
 func dockPosition() -> String {
     CFPreferencesAppSynchronize(dockDomain)
@@ -54,7 +11,8 @@ func dockPosition() -> String {
 
 @MainActor
 final class Automation: NSObject, ObservableObject {
-    @Published private(set) var enabled = BetterDisplay.enabled
+    static let preference = "automationEnabled"
+    @Published private(set) var enabled = UserDefaults.standard.bool(forKey: preference)
     @Published private(set) var switching = false
     @Published private(set) var screens = Screens.current()
     @Published private(set) var dock = dockPosition()
@@ -62,87 +20,203 @@ final class Automation: NSObject, ObservableObject {
     private var lastPosition: String?
     private var pending: Timer?
     private var recheck: Timer?
+    private var recovery: PanelRecovery?
+    private var sleeping = false
+    private var screensAsleep = false
+    private var blocked = false
+    private var quitAfterRestore = false
     var iconChanged: (() -> Void)?
 
     func start() {
         NotificationCenter.default.addObserver(self, selector: #selector(screenChanged),
             name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        let center = NSWorkspace.shared.notificationCenter
         for event in [NSWorkspace.didWakeNotification, NSWorkspace.screensDidWakeNotification,
                       NSWorkspace.sessionDidBecomeActiveNotification] {
-            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(screenChanged),
-                                                              name: event, object: nil)
+            center.addObserver(self, selector: #selector(woke), name: event, object: nil)
         }
-        if enabled && BetterDisplay.running == nil {
-            setEnabled(true)
-        } else {
-            beginWatching()
+        for event in [NSWorkspace.willSleepNotification, NSWorkspace.sessionDidResignActiveNotification] {
+            center.addObserver(self, selector: #selector(willSleep), name: event, object: nil)
         }
+        center.addObserver(self, selector: #selector(displaysSlept),
+                           name: NSWorkspace.screensDidSleepNotification, object: nil)
+        if let reason = DisplayControl.unavailable {
+            message = reason
+            enabled = false
+            iconChanged?()
+        }
+        if enabled { beginWatching() }
     }
 
     func refresh() {
-        screens = Screens.current()
-        dock = dockPosition()
+        let state = Screens.current()
+        if screens != state { screens = state }
+        let position = dockPosition()
+        if dock != position { dock = position }
     }
 
     func setEnabled(_ target: Bool, quit: Bool = false) {
         guard !switching else { return }
-        // Block both pending and new Dock changes before BetterDisplay quits.
-        switching = true
-        enabled = target
-        message = nil
+        if target, let reason = DisplayControl.unavailable {
+            message = reason
+            return
+        }
+        if target, recovery == nil, let current = Screens.current(),
+           current.closed == false, !current.builtIn {
+            message = "The MacBook screen is already disconnected. Restore it in your other display manager first."
+            return
+        }
         pending?.invalidate()
         pending = nil
-        recheck?.invalidate()
-        recheck = nil
+        message = nil
+        blocked = false
         lastPosition = nil
+        enabled = target
+        UserDefaults.standard.set(target, forKey: Self.preference)
+        quitAfterRestore = quit
         iconChanged?()
-        Task {
-            do {
-                try await BetterDisplay.setEnabled(target)
-            } catch {
-                message = error.localizedDescription
-            }
-            enabled = BetterDisplay.enabled
-            switching = false
-            refresh()
-            iconChanged?()
-            if quit && !enabled && message == nil {
-                NSApp.terminate(nil)
-            } else {
-                beginWatching()
-            }
+        if enabled {
+            beginWatching()
+        } else {
+            // No Dock writes after Off, including events generated by restoring.
+            reconcile()
         }
     }
 
+    func endSession() {
+        guard let recovery, Screens.current()?.closed != true else { return }
+        try? DisplayControl.restore(recovery.id)
+    }
+
     private func beginWatching() {
-        guard enabled else { return }
-        // A soft disconnect can leave no usable screen at the last event.
-        recheck = Timer.scheduledTimer(timeInterval: 5, target: self,
-                                     selector: #selector(fallback), userInfo: nil, repeats: true)
-        recheck?.tolerance = 0.5
+        if recheck == nil {
+            recheck = Timer.scheduledTimer(timeInterval: 5, target: self,
+                                          selector: #selector(fallback), userInfo: nil, repeats: true)
+            recheck?.tolerance = 0.5
+        }
+        screenChanged()
+    }
+
+    @objc private func willSleep() {
+        sleeping = true
+        pending?.invalidate()
+        pending = nil
+    }
+
+    @objc private func displaysSlept() {
+        // Unplugging the sole monitor may also put the displays to sleep.
+        // Continue checking for removal even before the next wake event.
+        screensAsleep = true
+    }
+
+    @objc private func woke() {
+        sleeping = false
+        screensAsleep = false
         screenChanged()
     }
 
     @objc private func screenChanged() {
-        guard !switching else { return }
+        guard !sleeping, !switching else { return }
         pending?.invalidate()
-        // Wait for the panel and monitor to settle before touching the Dock.
-        pending = Timer.scheduledTimer(timeInterval: 1.5, target: self,
+        pending = Timer.scheduledTimer(timeInterval: recovery == nil ? 1.5 : 0.45, target: self,
                                       selector: #selector(settled), userInfo: nil, repeats: false)
     }
 
     @objc private func settled() {
         pending = nil
-        guard !switching else { return }
-        refresh()
-        if enabled, let target = screens?.target { applyPosition(target) }
+        reconcile()
     }
 
     @objc private func fallback() {
-        guard enabled, !switching, pending == nil, let current = Screens.current(),
-              current.target != lastPosition else { return }
-        screens = current
-        applyPosition(current.target)
+        guard !sleeping, !switching, pending == nil else { return }
+        reconcile(fallback: true)
+    }
+
+    private func reconcile(fallback: Bool = false) {
+        refresh()
+        if screens?.activePanel == true { screensAsleep = false }
+        if screens?.builtIn == true, let previous = recovery {
+            previous.disarm()
+            recovery = nil
+        }
+        let lostMonitor = screens?.monitors.isEmpty != false ||
+            (!screensAsleep && screens?.usable.isEmpty == true)
+        if let recovery, !enabled || lostMonitor || !recovery.running {
+            if !recovery.running { blocked = true }
+            if screens?.closed != true {
+                restore(recovery.id)
+                return
+            }
+        }
+        guard enabled else {
+            if recovery == nil {
+                recheck?.invalidate()
+                recheck = nil
+            }
+            if quitAfterRestore { NSApp.terminate(nil) }
+            return
+        }
+        guard let screens, !screensAsleep else { return }
+        if screens.monitors.isEmpty {
+            blocked = false
+            message = nil
+        } else if recovery == nil, screens.closed == false, !screens.builtIn {
+            message = "Another display manager disconnected this screen. Restore it there first."
+        } else if screens.activePanel && screens.usable.isEmpty {
+            message = "Waiting for an awake, unmirrored monitor."
+        }
+        if !blocked, recovery == nil, screens.closed == false, screens.activePanel,
+           !screens.usable.isEmpty, let panel = screens.panel {
+            do {
+                let guardProcess = try PanelRecovery(id: panel)
+                guard guardProcess.running else { throw DisplayControl.Failure("Screen recovery is unavailable.") }
+                try DisplayControl.disconnect(panel)
+                recovery = guardProcess
+                message = nil
+                verifyChange(restoring: false)
+                return
+            } catch {
+                // Do not loop on a refused request or an unknown display layout.
+                blocked = true
+                message = error.localizedDescription
+            }
+        }
+        if let target = screens.target, !fallback || target != lastPosition {
+            applyPosition(target)
+        }
+    }
+
+    private func restore(_ id: CGDirectDisplayID) {
+        do {
+            try DisplayControl.restore(id)
+            verifyChange(restoring: true)
+        } catch {
+            message = error.localizedDescription
+            quitAfterRestore = false
+        }
+    }
+
+    private func verifyChange(restoring: Bool) {
+        switching = true
+        iconChanged?()
+        // A successful transaction can return before the panel comes online.
+        Task {
+            try? await Task.sleep(for: .milliseconds(1200))
+            switching = false
+            iconChanged?()
+            refresh()
+            if restoring, screens?.builtIn != true {
+                message = "Waiting for the MacBook screen. Reconnect the monitor if needed."
+                quitAfterRestore = false
+                return  // Keep the original ID and retry on the next recheck.
+            }
+            if restoring { message = nil }
+            if !restoring, screens?.builtIn == true {
+                blocked = true
+                message = "macOS kept the MacBook screen on. Toggle automation to retry."
+            }
+            if !sleeping { reconcile() }
+        }
     }
 
     private func applyPosition(_ target: String) {

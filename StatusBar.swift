@@ -5,10 +5,20 @@ import SwiftUI
 @MainActor
 struct DisplayDockApp {
     static func main() {
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--recover-on-exit",
+           let id = CGDirectDisplayID(CommandLine.arguments[2]), id != kCGNullDirectDisplay {
+            PanelRecovery.waitForOwner(id)
+            return
+        }
         if CommandLine.arguments.dropFirst().first == "--status" {
             let screens = Screens.current()
-            let enabled = BetterDisplay.enabled
+            let enabled = UserDefaults.standard.bool(forKey: Automation.preference)
             print("Automation: \(enabled ? "on" : "off")")
+            print("Native display controls: \(DisplayControl.unavailable ?? "available")")
+            print("Built-in panel ID: \(DisplayControl.panelID().map(String.init) ?? "unknown")")
+            print("Lid: \(screens?.closed.map { $0 ? "closed" : "open" } ?? "unknown")")
+            print("Physical monitors: \(screens?.monitors.count ?? 0)")
+            print("Active, unmirrored monitors: \(screens?.usable.count ?? 0)")
             print("MacBook screen: \(screens.map { $0.builtIn ? "on" : "off" } ?? "waiting")")
             print("Current Dock: \(dockPosition())")
             print("Desired Dock: \(enabled ? screens?.target ?? "waiting for an awake display" : "unchanged")")
@@ -45,6 +55,10 @@ final class StatusBar: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !popover.isShown { togglePopover() }
         return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        automation.endSession()
     }
 
     @objc private func togglePopover() {
@@ -131,7 +145,7 @@ private struct ControlPanel: View {
             HStack {
                 if automation.switching {
                     ProgressView().controlSize(.small)
-                    Text("Restarting BetterDisplay…").font(.callout).foregroundStyle(.secondary)
+                    Text("Updating displays…").font(.callout).foregroundStyle(.secondary)
                 } else {
                     Button {
                         if automation.enabled { automation.setEnabled(false, quit: true) }

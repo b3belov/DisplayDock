@@ -12,7 +12,7 @@ cache="$out/ModuleCache"
 /usr/bin/swift -module-cache-path "$cache" AppIcon.swift "$icons"
 /usr/bin/iconutil -c icns "$icons" -o "$app/Contents/Resources/DisplayDock.icns"
 /usr/bin/swiftc -module-cache-path "$cache" -O -parse-as-library -warnings-as-errors \
-    -target arm64-apple-macos14.0 DisplayDock.swift BetterDisplay.swift StatusBar.swift \
+    -target arm64-apple-macos14.0 DisplayDock.swift DisplayControl.swift StatusBar.swift \
     -o "$app/Contents/MacOS/DisplayDock"
 /usr/bin/codesign --force --sign - --timestamp=none "$app"
 /usr/bin/codesign --verify --strict --verbose=2 "$app"
